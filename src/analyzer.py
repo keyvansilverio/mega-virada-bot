@@ -12,8 +12,11 @@ import pandas as pd
 
 MIN_SUM = 150
 MAX_SUM = 220
+CALIBRATED_MIN_SUM = 140
+CALIBRATED_MAX_SUM = 230
 TOTAL_NUMBERS = 60
 NUMBERS_PER_GAME = 6
+VALID_PROFILES = ("estrito", "calibrado")
 
 # Perfis estratificados (quentes, frias, intermediarias) somando 6 dezenas por jogo.
 MIX_PROFILES: tuple[tuple[int, int, int], ...] = (
@@ -219,8 +222,16 @@ def analyze_history(history: list[dict[str, Any]]) -> HistoricalStats:
     )
 
 
-def validate_game(dezenas: list[int], stats: HistoricalStats) -> tuple[bool, list[str]]:
-    """Valida um jogo contra todos os filtros combinatorios e historicos exigidos."""
+def validate_game(
+    dezenas: list[int],
+    stats: HistoricalStats,
+    profile: str = "estrito",
+    allow_edge_parity: bool = False,
+) -> tuple[bool, list[str]]:
+    """Valida um jogo contra os filtros combinatorios e historicos do perfil escolhido."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Perfil invalido '{profile}'. Use um de: {VALID_PROFILES}.")
+
     reasons: list[str] = []
 
     if len(dezenas) != NUMBERS_PER_GAME or len(set(dezenas)) != NUMBERS_PER_GAME:
@@ -237,12 +248,15 @@ def validate_game(dezenas: list[int], stats: HistoricalStats) -> tuple[bool, lis
         reasons.append("Combinacao ja sorteada anteriormente na historia da Mega-Sena.")
 
     pares = sum(1 for n in ordered if n % 2 == 0)
-    if pares not in (2, 3, 4):
+    allowed_pares = (1, 2, 3, 4, 5) if (profile == "calibrado" and allow_edge_parity) else (2, 3, 4)
+    if pares not in allowed_pares:
         reasons.append(f"Equilibrio par/impar fora do permitido ({pares}P/{6 - pares}I).")
 
+    min_sum = CALIBRATED_MIN_SUM if profile == "calibrado" else MIN_SUM
+    max_sum = CALIBRATED_MAX_SUM if profile == "calibrado" else MAX_SUM
     soma = sum(ordered)
-    if not (MIN_SUM <= soma <= MAX_SUM):
-        reasons.append(f"Soma {soma} fora da faixa ideal ({MIN_SUM}..{MAX_SUM}).")
+    if not (min_sum <= soma <= max_sum):
+        reasons.append(f"Soma {soma} fora da faixa ideal ({min_sum}..{max_sum}).")
 
     row_counts = Counter(_volante_row(n) for n in ordered)
     if max(row_counts.values()) > 2:
@@ -260,12 +274,18 @@ def validate_game(dezenas: list[int], stats: HistoricalStats) -> tuple[bool, lis
         reasons.append("Contem sequencia de 3 ou mais numeros consecutivos.")
 
     final_counts = Counter(n % 10 for n in ordered)
-    if max(final_counts.values()) > 2 or len(final_counts) < 5:
+    min_distinct_finals = 4 if profile == "calibrado" else 5
+    if max(final_counts.values()) > 2 or len(final_counts) < min_distinct_finals:
         reasons.append("Concentracao excessiva de digitos finais repetidos.")
 
     multiplos_10 = sum(1 for n in ordered if n % 10 == 0)
     if multiplos_10 > 1:
         reasons.append(f"Excesso de multiplos de 10 ({multiplos_10}).")
+
+    # Evita concentracao de 5 ou 6 numeros de calendario (01..31), reduzindo risco de divisao.
+    low_calendar = sum(1 for n in ordered if n <= 31)
+    if low_calendar > 4:
+        reasons.append(f"Excesso de dezenas de calendario <=31 ({low_calendar}/6).")
 
     q_count = sum(1 for n in ordered if n in stats.quentes)
     f_count = sum(1 for n in ordered if n in stats.frias)
@@ -306,25 +326,47 @@ def _build_justificativa(
     finais: dict[int, int],
     multiplos_10: int,
     mix: tuple[int, int, int],
+    profile: str = "estrito",
 ) -> str:
     """Gera justificativa objetiva em portugues explicando o equilibrio do jogo."""
     q, f, m = mix
+    min_sum = CALIBRATED_MIN_SUM if profile == "calibrado" else MIN_SUM
+    max_sum = CALIBRATED_MAX_SUM if profile == "calibrado" else MAX_SUM
+    low_cal = sum(1 for n in dezenas if n <= 31)
     quad_resumo = ", ".join(f"{k}:{quadrantes[k]}" for k in sorted(quadrantes))
     return (
-        f"Soma {soma} na faixa historica ({MIN_SUM}-{MAX_SUM}); "
+        f"Soma {soma} na faixa ({min_sum}-{max_sum}); "
         f"{pares}P/{impares}I; "
-        f"espalhado em {len(linhas)} linhas, {len(colunas)} colunas e {len(quadrantes)} quadrantes ({quad_resumo}); "
-        f"{len(finais)} finais distintos (mult.10={multiplos_10}); "
+        f"{len(linhas)} linhas, {len(colunas)} colunas e {len(quadrantes)} quadrantes ({quad_resumo}); "
+        f"{len(finais)} finais distintos (mult.10={multiplos_10}, <=31:{low_cal}); "
         f"sem triplas consecutivas; mix {q}Q/{f}F/{m}I."
     )
+
+
+def _score_candidate_for_portfolio(
+    cand: list[int],
+    selected_sets: list[set[int]],
+    used_numbers: set[int],
+) -> tuple[int, int, int, int]:
+    """Pontua candidato priorizando cobertura maxima de dezenas novas e baixa sobreposicao."""
+    cand_set = set(cand)
+    new_covered = len(cand_set - used_numbers)
+    max_ov = max((len(cand_set & prev) for prev in selected_sets), default=0)
+    total_ov = sum(len(cand_set & prev) for prev in selected_sets)
+    quad_count = len({_volante_quadrant(n) for n in cand})
+    cal_penalty = abs(sum(1 for n in cand if n <= 31) - 3)
+    return (new_covered, -max_ov, quad_count, -total_ov - cal_penalty)
 
 
 def generate_games(
     stats: HistoricalStats,
     num_games: int = 7,
     seed: int | None = None,
+    profile: str = "estrito",
 ) -> list[GeneratedGame]:
-    """Gera `num_games` jogos de 6 dezenas obedecendo a todos os filtros combinatorios."""
+    """Gera `num_games` jogos de 6 dezenas obedecendo aos filtros e otimizando cobertura."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Perfil invalido '{profile}'. Use um de: {VALID_PROFILES}.")
     if num_games <= 0:
         return []
 
@@ -360,23 +402,32 @@ def generate_games(
     ]
 
     selected_sets: list[set[int]] = []
+    used_numbers: set[int] = set()
     generated: list[GeneratedGame] = []
+    edge_parity_used = 0
+    candidate_batch_size = 28
 
     for idx in range(num_games):
-        profile = MIX_PROFILES[idx % len(MIX_PROFILES)]
-        q_target, f_target, m_target = profile
-        max_overlap = 2 if num_games <= 10 else 3
+        mix_profile = MIX_PROFILES[idx % len(MIX_PROFILES)]
+        q_target, f_target, m_target = mix_profile
+        strict_overlap_cap = 1 if num_games <= 7 else 2
+        allow_edge = profile == "calibrado" and edge_parity_used == 0
 
-        chosen: list[int] | None = None
+        pool_candidates: list[list[int]] = []
         fallback_candidate: list[int] | None = None
 
-        for attempt in range(15000):
+        for attempt in range(18000):
             cand = sorted(
                 _weighted_sample_without_replacement(q_pool, q_weights, q_target, rng)
                 + _weighted_sample_without_replacement(f_pool, f_weights, f_target, rng)
                 + _weighted_sample_without_replacement(m_pool, m_weights, m_target, rng)
             )
-            ok, _ = validate_game(cand, stats)
+            ok, _ = validate_game(
+                cand,
+                stats,
+                profile=profile,
+                allow_edge_parity=allow_edge,
+            )
             if not ok:
                 continue
 
@@ -384,22 +435,25 @@ def generate_games(
             if any(cand_set == prev for prev in selected_sets):
                 continue
 
-            # Na maior parte das tentativas, prioriza cobertura dos 4 quadrantes e baixa sobreposicao.
-            quad_count = len({_volante_quadrant(n) for n in cand})
-            if attempt < 6000 and quad_count < 4:
-                if fallback_candidate is None and all(len(cand_set & prev) <= max_overlap for prev in selected_sets):
-                    fallback_candidate = cand
-                continue
-
-            overlap_limit = max_overlap if attempt < 11000 else max_overlap + 1
-            if all(len(cand_set & prev) <= overlap_limit for prev in selected_sets):
-                chosen = cand
-                break
-
-            if fallback_candidate is None:
+            max_ov = max((len(cand_set & prev) for prev in selected_sets), default=0)
+            if fallback_candidate is None and max_ov <= 2:
                 fallback_candidate = cand
 
-        if chosen is None:
+            # Fase inicial: exige sobreposicao <= strict_overlap_cap para maximizar cobertura.
+            allowed_ov = strict_overlap_cap if attempt < 9000 else (2 if attempt < 15000 else 3)
+            if max_ov <= allowed_ov:
+                pool_candidates.append(cand)
+                if len(pool_candidates) >= candidate_batch_size:
+                    break
+                if attempt >= 11000 and pool_candidates:
+                    break
+
+        if pool_candidates:
+            chosen = max(
+                pool_candidates,
+                key=lambda c: _score_candidate_for_portfolio(c, selected_sets, used_numbers),
+            )
+        else:
             chosen = fallback_candidate
 
         if chosen is None:
@@ -408,8 +462,11 @@ def generate_games(
             )
 
         selected_sets.append(set(chosen))
+        used_numbers.update(chosen)
         soma = sum(chosen)
         pares = sum(1 for n in chosen if n % 2 == 0)
+        if pares not in (2, 3, 4):
+            edge_parity_used += 1
         impares = NUMBERS_PER_GAME - pares
         linhas = dict(sorted(Counter(_volante_row(n) for n in chosen).items()))
         colunas = dict(sorted(Counter(_volante_col(n) for n in chosen).items()))
@@ -446,11 +503,88 @@ def generate_games(
                     finais,
                     multiplos_10,
                     mix,
+                    profile=profile,
                 ),
             )
         )
 
     return generated
+
+
+def compute_backtest_insights(
+    history: list[dict[str, Any]],
+    extra_draws: list[list[int]] | None = None,
+) -> dict[str, Any]:
+    """Calcula taxas reais de aderencia dos filtros no historico da Mega-Sena e Mega da Virada."""
+    all_draws = [sorted(int(x) for x in d["dezenas"]) for d in history]
+    virada_draws = [sorted(int(x) for x in d["dezenas"]) for d in history if d.get("mega_da_virada")]
+
+    if extra_draws:
+        existing = {tuple(d) for d in all_draws}
+        for extra in extra_draws:
+            norm = sorted(int(x) for x in extra)
+            if tuple(norm) not in existing:
+                all_draws.append(norm)
+                virada_draws.append(norm)
+
+    def _rates(subset: list[list[int]]) -> dict[str, float | int]:
+        total = max(1, len(subset))
+        pass_estrito = 0
+        pass_calibrado = 0
+        pass_finals5 = 0
+        pass_finals4 = 0
+        pass_sum_150_220 = 0
+        pass_sum_140_230 = 0
+        pass_parity_2_4 = 0
+        pass_parity_1_5 = 0
+        for dez in subset:
+            s = sum(dez)
+            p = sum(1 for x in dez if x % 2 == 0)
+            r_ok = max(Counter(_volante_row(x) for x in dez).values()) <= 2
+            c_ok = max(Counter(_volante_col(x) for x in dez).values()) <= 2
+            q_ok = len(Counter(_volante_quadrant(x) for x in dez)) >= 3
+            f_cnt = Counter(x % 10 for x in dez)
+            f5_ok = len(f_cnt) >= 5 and max(f_cnt.values()) <= 2
+            f4_ok = len(f_cnt) >= 4 and max(f_cnt.values()) <= 2
+            m10_ok = sum(1 for x in dez if x % 10 == 0) <= 1
+            t_ok = not _has_consecutive_triple(dez)
+            cal_ok = sum(1 for x in dez if x <= 31) <= 4
+
+            if 150 <= s <= 220:
+                pass_sum_150_220 += 1
+            if 140 <= s <= 230:
+                pass_sum_140_230 += 1
+            if p in (2, 3, 4):
+                pass_parity_2_4 += 1
+            if p in (1, 2, 3, 4, 5):
+                pass_parity_1_5 += 1
+            if f5_ok:
+                pass_finals5 += 1
+            if f4_ok:
+                pass_finals4 += 1
+
+            base_geo = r_ok and c_ok and q_ok and m10_ok and t_ok and cal_ok
+            if base_geo and (150 <= s <= 220) and (p in (2, 3, 4)) and f5_ok:
+                pass_estrito += 1
+            if base_geo and (140 <= s <= 230) and (p in (1, 2, 3, 4, 5)) and f4_ok:
+                pass_calibrado += 1
+
+        return {
+            "total": len(subset),
+            "estrito_pct": round(100.0 * pass_estrito / total, 1),
+            "calibrado_pct": round(100.0 * pass_calibrado / total, 1),
+            "finais5_pct": round(100.0 * pass_finals5 / total, 1),
+            "finais4_pct": round(100.0 * pass_finals4 / total, 1),
+            "soma_150_220_pct": round(100.0 * pass_sum_150_220 / total, 1),
+            "soma_140_230_pct": round(100.0 * pass_sum_140_230 / total, 1),
+            "par_2_4_pct": round(100.0 * pass_parity_2_4 / total, 1),
+            "par_1_5_pct": round(100.0 * pass_parity_1_5 / total, 1),
+        }
+
+    return {
+        "geral": _rates(all_draws),
+        "virada": _rates(virada_draws),
+    }
 
 
 if __name__ == "__main__":

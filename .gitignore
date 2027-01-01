@@ -4,4 +4,5 @@ __pycache__/
 *$py.class
 .env
 data/historico_megasena.json
+data/jogos_gerados_*.json
 .DS_Store

@@ -1,8 +1,8 @@
 # mega-virada-bot
 
-Projeto em Python para **análise estatística do histórico oficial da Mega-Sena (com foco na Mega da Virada)** e **automação assistida no portal Loterias Online da Caixa** usando Playwright.
+Projeto em Python para **análise estatística do histórico oficial da Mega-Sena (com foco na Mega da Virada)**, **conferência automática de apostas** e **automação assistida no portal Loterias Online da Caixa** usando Playwright.
 
-> **Aviso Matemático:** Cada sorteio da Mega-Sena é um evento independente (probabilidade idêntica de **1 em 50.063.860** para qualquer combinação de 6 dezenas). As heurísticas estatísticas deste projeto servem exclusivamente para evitar combinações atípicas na prática e reduzir a chance de divisão de prêmio em caso de acerto.
+> **Aviso Matemático:** Cada sorteio da Mega-Sena é um evento independente (probabilidade idêntica de **1 em 50.063.860** para qualquer combinação de 6 dezenas). As heurísticas estatísticas deste projeto servem exclusivamente para evitar combinações atípicas na prática, maximizar cobertura entre volantes e reduzir a chance de divisão de prêmio em caso de acerto.
 
 ---
 
@@ -11,15 +11,17 @@ Projeto em Python para **análise estatística do histórico oficial da Mega-Sen
 ```text
 mega-virada-bot/
 ├── data/
-│   └── historico_megasena.json   # Cache local gerado automaticamente
+│   ├── historico_megasena.json       # Cache local gerado automaticamente
+│   └── jogos_gerados_*.json          # Volantes salvos automaticamente (ignorado no Git)
 ├── src/
 │   ├── __init__.py
-│   ├── fetcher.py                # Coleta e sincronização incremental via API da Caixa / espelhos
-│   ├── analyzer.py               # Motor estatístico e filtros combinatórios
-│   └── bettor.py                 # Automação assistida via Playwright (headless=False)
+│   ├── fetcher.py                    # Coleta e sincronização incremental via API da Caixa / espelhos
+│   ├── analyzer.py                   # Motor estatístico, backtest empírico e otimizador de cobertura
+│   ├── storage.py                    # Persistência local e conferência de resultados
+│   └── bettor.py                     # Automação assistida via Playwright (headless=False)
 ├── .env.example
 ├── .gitignore
-├── main.py                       # CLI interativa (Rich)
+├── main.py                           # CLI interativa (Rich)
 ├── README.md
 └── requirements.txt
 ```
@@ -43,32 +45,39 @@ cp .env.example .env
 
 ## Como Executar
 
-1. **Executar análise + CLI interativa (pergunta ao final se deseja abrir o navegador):**
+1. **Executar análise, gerar e salvar 7 jogos + perguntar sobre o navegador:**
    ```bash
    python main.py
    ```
 
-2. **Apenas coletar, analisar e gerar os 7 jogos (sem abrir navegador):**
+2. **Apenas gerar e salvar os 7 jogos no perfil padrão (`estrito`) ou calibrado (`calibrado`):**
    ```bash
    python main.py --no-bet
+   python main.py --perfil calibrado --no-bet
    ```
 
-3. **Forçar atualização completa da base e usar semente fixa:**
+3. **Conferir o último arquivo salvo em `data/jogos_gerados_*.json` contra um resultado:**
+   ```bash
+   python main.py --conferir "49 35 54 59 15 05"
+   ```
+   Ou especificando um arquivo de jogos:
+   ```bash
+   python main.py --conferir "49 35 54 59 15 05" --jogos-file data/jogos_gerados_20261220_190000.json
+   ```
+
+4. **Forçar atualização completa da base e usar semente fixa:**
    ```bash
    python main.py --refresh --seed 2026 --no-bet
    ```
 
 ---
 
-## Regras do Motor Estatístico (`src/analyzer.py`)
+## Perfis do Motor Estatístico (`src/analyzer.py`)
 
-Todos os 7 jogos gerados passam obrigatoriamente pelas seguintes validações:
-- **Equilíbrio Par/Ímpar:** apenas `3P/3I`, `4P/2I` ou `2P/4I`.
-- **Soma das Dezenas:** entre `150` e `220` (faixa de maior concentração histórica).
-- **Distribuição Espacial (Volante 6×10):** máximo de 2 dezenas na mesma linha e máximo de 2 na mesma coluna, distribuídas em pelo menos 3 quadrantes (priorizando os 4 quadrantes).
-- **Sequências:** proibidas sequências de 3 ou mais números consecutivos.
-- **Múltiplos de 10 e Finais:** máximo de 1 múltiplo de 10 por jogo e no mínimo 5 dígitos finais distintos (evitando concentração em um mesmo final).
-- **Mix Estatístico & Anti-Repetição:** partição disjunta entre dezenas *quentes*, *frias* (mais atrasadas) e *intermediárias*, garantindo presença das três faixas em cada jogo e bloqueando combinações já sorteadas na história da Mega-Sena.
+O gerador utiliza um **otimizador de cobertura do portfólio** (priorizando sobreposição máxima de apenas 1 dezena entre jogos, cobrindo tipicamente de **38 a 42 dezenas distintas** do volante nos 7 jogos) e bloqueio anti-calendário (máx. 4 dezenas ≤ 31):
+
+- **`estrito` (padrão):** Par/Ímpar `3P/3I`, `4P/2I` ou `2P/4I`; soma `150–220`; máx. 2 dezenas por linha e por coluna; ≥ 3 quadrantes; sem triplas consecutivas; ≥ 5 finais distintos (máx. 1 múltiplo de 10); mix Q/F/I; nunca sorteado antes.
+- **`calibrado` (ajustado via backtest empírico):** amplia soma para `140–230` (74,3% dos sorteios), aceita ≥ 4 finais distintos com máx. 2 por dígito (95,4% dos sorteios) e permite até 1 jogo com paridade `1P/5I` ou `5P/1I` (como nas últimas Mega da Virada), elevando a aderência histórica na Mega da Virada sem perder proteção contra combinações atípicas.
 
 ---
 
